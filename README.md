@@ -27,7 +27,7 @@ signatures against single-family cryptanalytic breaks or trapdoors.
      colliding step in a sequential chain propagates collisions through every
      subsequent ideal permutation. Formal verification must therefore prove
      bijectivity of *each unwrapped inner permutation*, not only the outer
-     Sponge/MMO wrapper. `PermCombiner/UnwrappedBijections.lean` proves full
+     Sponge / feed-forward wrapper. `PermCombiner/UnwrappedBijections.lean` proves full
      multi-round bijectivity for SHA-256 (256-bit), SHA-512 (512-bit), BLAKE2b
      (1,024-bit), Threefish-512 (512-bit), and Keccak-f[1600] (1,600-bit).
    - **Trap B (Heterogeneous permutation widths are the real cost driver):**
