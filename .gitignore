@@ -1,0 +1,6 @@
+.lake/
+bench/target/
+*.olean
+*.ilean
+*.trace
+.DS_Store

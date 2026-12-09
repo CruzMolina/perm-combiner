@@ -1,0 +1,6 @@
+name = "perm_combiner"
+version = "0.1.0"
+defaultTargets = ["PermCombiner"]
+
+[[lean_lib]]
+name = "PermCombiner"
