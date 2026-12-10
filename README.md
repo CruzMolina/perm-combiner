@@ -74,7 +74,7 @@ lake build --wfail
 Zero-dependency Rust crate under `bench/`, verified bit-for-bit against official
 NIST FIPS 180-4 (`SHA-256`, `SHA-512`), FIPS 202 (`SHA3-256`), RFC 7693
 (`BLAKE2b-256`), and Skein 1.3 (`Skein-512-256`) test vectors plus a 1-of-4
-full-input absorption test (6/6 tests pass on native ARMv8 hardware). All timings
+full-input absorption test and XOR2 batch-equivalence test (7/7 tests pass on native ARMv8 hardware). All timings
 are **median of 7 trials** after a 250 ms CPU frequency warmup.
 
 ### 1. Raw Unwrapped Inner Permutation Latency (ns / call)
@@ -124,6 +124,29 @@ sub-slices of a 1600-bit state hits Trap B if Keccak-f[1600] is trapdoored.
 `Sponge512` absorbs 32-byte blocks (`c = 256` bits, 128-bit collision security)
 into an unkeyed 512-bit state before applying `Q`, so arbitrary-length inputs
 require `ceil((len + 1) / 32)` calls of `Q`.
+
+### 4. Batched 64-Byte PQ Merkle Layer (`Salted XOR2` vs. `Seq512 Native Pair`, ns / node)
+
+Head-to-head comparison of 2-family salted XOR (`SHA-512` + `Skein-512-256`)
+against the width-matched 2x512-bit unwrapped feed-forward pair
+(`SHA-512 perm ∘ Threefish-512`) on a 16,384-node height-14 Merkle subtree
+(measured in one native Apple M2 Pro run, 12 cores). Appending a 5-byte domain
+salt (`"skein"`) pushes 64-byte nodes to 69 bytes and crosses Skein-512's
+64-byte block boundary (3 Threefish-512 calls instead of 2), so both
+suffix-salted (69 B) and zero-spill IV/personalization-salted (64 B) baselines
+are shown:
+
+| Mode | XOR2 (IV salt, 64 B) | XOR2 (suffix salt, 69 B) | Seq512 Native Pair | Ratio (IV / suffix) |
+|---|---:|---:|---:|---:|
+| Single node (1T latency) | 475.0 ns | 657.7 ns | **317.4 ns** | **1.50x / 2.07x** |
+| Batch 16,384 nodes, **1T** | 470.8 ns/node | 653.6 ns/node | **302.2 ns/node** | **1.56x / 2.16x** |
+| Batch 16,384 nodes, **2T split** (`1T SHA-512 + 1T Skein`) | 319.3 ns/node | 478.6 ns/node | *(157.2 ns/node node-parallel 2T)* | **2.03x / 3.04x** |
+| Batch 16,384 nodes, **2T node-parallel** | 243.8 ns/node | 334.1 ns/node | **157.2 ns/node** | **1.55x / 2.13x** |
+| Batch 16,384 nodes, **12T node-parallel** (all cores) | 75.9 ns/node | 104.5 ns/node | **51.1 ns/node** | **1.49x / 2.04x** |
+
+(1,024-node 1T batching gives the same ratio: 656.4 ns/node 1-pass and
+628.6 ns/node 2-pass for suffix-salted XOR2 vs. 303.8 ns/node for Seq512,
+2.07x to 2.16x.)
 
 Reproduce:
 
