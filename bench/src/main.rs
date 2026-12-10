@@ -64,6 +64,33 @@ fn salted_xor_sha512(data: &[u8], use_hw: bool) -> [u8; 32] {
     xor32(xor32(h1, h2), xor32(h3, h4))
 }
 
+/// 2-way salted XOR combiner (SHA-512 truncated to 256 bits XOR Skein-512-256).
+/// Direct 2-family baseline for the width-matched 2x512b sequential pair (SHA-512 + Threefish-512).
+fn salted_xor2_sha512_skein(data: &[u8], use_hw: bool) -> [u8; 32] {
+    let mut stack = [0u8; 1040];
+    let n = data.len();
+    stack[..n].copy_from_slice(data);
+
+    stack[n..n + 4].copy_from_slice(b"sha2");
+    let h1_full = sha512::hash(&stack[..n + 4], use_hw);
+    let h1: [u8; 32] = h1_full[..32].try_into().unwrap();
+
+    stack[n..n + 5].copy_from_slice(b"skein");
+    let h2 = skein::skein_512_256(&stack[..n + 5]);
+
+    xor32(h1, h2)
+}
+
+/// 2-way XOR combiner with zero block-spill (models precomputed IV / Skein personalization
+/// domain separation, keeping both SHA-512 and Skein-512-256 at their exact 64-byte input cost:
+/// 1 SHA-512 block + 2 Threefish-512 calls).
+fn xor2_sha512_skein_nospill(data: &[u8], use_hw: bool) -> [u8; 32] {
+    let h1_full = sha512::hash(data, use_hw);
+    let h1: [u8; 32] = h1_full[..32].try_into().unwrap();
+    let h2 = skein::skein_512_256(data);
+    xor32(h1, h2)
+}
+
 /// Single-wrapper sequential unwrapped permutation step (1 call per family:
 /// SHA-512 inner perm + Threefish-512 + BLAKE2b inner perm + Keccak-f[1600]).
 /// Absorbs 128-byte blocks into a 1600-bit sponge (rate = 128B = 1024b, cap = 576b).
@@ -267,6 +294,102 @@ fn bench_median_ns<F: FnMut(&[u8]) -> [u8; 32]>(mut f: F, input: &[u8], iters: u
     samples[TRIALS / 2]
 }
 
+/// Measure median latency (ns / unit) across 7 independent trials for a batch operation
+/// processing `units` items per call.
+fn bench_batch_median_ns<F: FnMut() -> [u8; 32]>(mut f: F, units: usize, rounds: usize) -> f64 {
+    const TRIALS: usize = 7;
+    let mut acc = [0u8; 32];
+    for _ in 0..(rounds / 4).max(8) {
+        acc = xor32(acc, f());
+    }
+    black_box(acc);
+
+    let mut samples = [0.0f64; TRIALS];
+    for sample in &mut samples {
+        let t0 = Instant::now();
+        for _ in 0..rounds {
+            acc = xor32(acc, f());
+        }
+        let elapsed = t0.elapsed();
+        black_box(acc);
+        *sample = elapsed.as_nanos() as f64 / (rounds * units) as f64;
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    samples[TRIALS / 2]
+}
+
+fn hash_batch_parallel<F>(nodes: &[[u8; 64]], out: &mut [[u8; 32]], threads: usize, f: F)
+where
+    F: Fn(&[u8; 64]) -> [u8; 32] + Sync,
+{
+    let n = nodes.len();
+    let t = threads.max(1).min(n);
+    if t == 1 {
+        for (dst, src) in out.iter_mut().zip(nodes.iter()) {
+            *dst = f(src);
+        }
+        return;
+    }
+    let chunk = (n + t - 1) / t;
+    std::thread::scope(|s| {
+        let f_ref = &f;
+        for (out_chunk, in_chunk) in out.chunks_mut(chunk).zip(nodes.chunks(chunk)) {
+            s.spawn(move || {
+                for (dst, src) in out_chunk.iter_mut().zip(in_chunk.iter()) {
+                    *dst = f_ref(src);
+                }
+            });
+        }
+    });
+}
+
+fn xor2_batch_two_pass(nodes: &[[u8; 64]], out: &mut [[u8; 32]], use_hw: bool) {
+    let mut buf = [0u8; 69];
+    for (dst, src) in out.iter_mut().zip(nodes.iter()) {
+        buf[..64].copy_from_slice(src);
+        buf[64..68].copy_from_slice(b"sha2");
+        let h1 = sha512::hash(&buf[..68], use_hw);
+        dst.copy_from_slice(&h1[..32]);
+    }
+    for (dst, src) in out.iter_mut().zip(nodes.iter()) {
+        buf[..64].copy_from_slice(src);
+        buf[64..69].copy_from_slice(b"skein");
+        let h2 = skein::skein_512_256(&buf[..69]);
+        *dst = xor32(*dst, h2);
+    }
+}
+
+fn xor2_batch_split_2t(
+    nodes: &[[u8; 64]],
+    tmp_a: &mut [[u8; 32]],
+    tmp_b: &mut [[u8; 32]],
+    out: &mut [[u8; 32]],
+    use_hw: bool,
+) {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut buf = [0u8; 68];
+            for (dst, src) in tmp_a.iter_mut().zip(nodes.iter()) {
+                buf[..64].copy_from_slice(src);
+                buf[64..68].copy_from_slice(b"sha2");
+                let h1 = sha512::hash(&buf, use_hw);
+                dst.copy_from_slice(&h1[..32]);
+            }
+        });
+        s.spawn(|| {
+            let mut buf = [0u8; 69];
+            for (dst, src) in tmp_b.iter_mut().zip(nodes.iter()) {
+                buf[..64].copy_from_slice(src);
+                buf[64..69].copy_from_slice(b"skein");
+                *dst = skein::skein_512_256(&buf);
+            }
+        });
+    });
+    for i in 0..nodes.len() {
+        out[i] = xor32(tmp_a[i], tmp_b[i]);
+    }
+}
+
 fn main() {
     #[cfg(target_arch = "aarch64")]
     let has_sha2 = std::arch::is_aarch64_feature_detected!("sha2");
@@ -329,12 +452,16 @@ fn main() {
     let iters_node = 40_000;
     let m_xor256 = bench_median_ns(|d| salted_xor_sha256(d, use_hw), &node64, iters_node);
     let m_xor512 = bench_median_ns(|d| salted_xor_sha512(d, use_hw), &node64, iters_node);
+    let m_xor2 = bench_median_ns(|d| salted_xor2_sha512_skein(d, use_hw), &node64, iters_node);
+    let m_xor2_ns = bench_median_ns(|d| xor2_sha512_skein_nospill(d, use_hw), &node64, iters_node);
     let m_raw1x = bench_median_ns(|d| seq_perm_4_single_call(d, use_hw), &node64, iters_node);
     let m_f4 = bench_median_ns(|d| mmo_512_fixed64(d.try_into().unwrap(), |s| perm_512_feistel(s, 4, use_hw)), &node64, iters_node);
     let m_f6 = bench_median_ns(|d| mmo_512_fixed64(d.try_into().unwrap(), |s| perm_512_feistel(s, 6, use_hw)), &node64, iters_node);
     let m_pair = bench_median_ns(|d| mmo_512_fixed64(d.try_into().unwrap(), |s| perm_512_native_pair(s, use_hw)), &node64, iters_node);
     println!("  Salted XOR4 (SHA-256 + SHA3 + BLAKE2b + Skein): {:7.1} ns (1.00x)", m_xor256);
     println!("  Salted XOR4 (SHA-512 + SHA3 + BLAKE2b + Skein): {:7.1} ns ({:.2}x)", m_xor512, m_xor512 / m_xor256);
+    println!("  Salted XOR2 (SHA-512 + Skein, suffix salt 69B): {:7.1} ns ({:.2}x vs XOR4, {:.2}x vs Seq2)", m_xor2, m_xor2 / m_xor256, m_xor2 / m_pair);
+    println!("  Salted XOR2 (SHA-512 + Skein, IV salt 64B):     {:7.1} ns ({:.2}x vs XOR4, {:.2}x vs Seq2)", m_xor2_ns, m_xor2_ns / m_xor256, m_xor2_ns / m_pair);
     println!("  Seq4 1x/family Sponge (width-mismatched):       {:7.1} ns ({:.2}x)", m_raw1x, m_raw1x / m_xor256);
     println!("  Seq512 Feed-Forward + 4r Feistel (SPRP):        {:7.1} ns ({:.2}x)", m_f4, m_f4 / m_xor256);
     println!("  Seq512 Feed-Forward + 6r Feistel (>5r indiff):  {:7.1} ns ({:.2}x)", m_f6, m_f6 / m_xor256);
@@ -367,6 +494,198 @@ fn main() {
             t_xor256, t_seq1x, t_sp_f4, t_sp_f6, t_sp_pair
         );
     }
+
+    // 4. Batched PQ Merkle layer (Salted XOR2 vs Seq512 Native Pair)
+    // Uses 16,384 nodes (height-14 subtree, 1 MiB) so multi-threaded batch time is multi-ms
+    // and OS thread spawn overhead is negligible (<1%). Also checks 1,024-node 1T batching.
+    const BATCH_1K: usize = 1024;
+    const BATCH_16K: usize = 16_384;
+    let n_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    println!(
+        "\n=== 4. Batched 64-Byte PQ Merkle Layer (ns / node, available_parallelism={}) ===",
+        n_cores
+    );
+    let nodes_1k: Vec<[u8; 64]> = (0..BATCH_1K)
+        .map(|k| std::array::from_fn(|i| ((k * 131 + i * 37 + 13) & 0xff) as u8))
+        .collect();
+    let mut out_1k = vec![[0u8; 32]; BATCH_1K];
+
+    let b1k_xor2_1t = bench_batch_median_ns(
+        || {
+            hash_batch_parallel(black_box(&nodes_1k), &mut out_1k, 1, |d| {
+                salted_xor2_sha512_skein(d, use_hw)
+            });
+            black_box(out_1k.as_slice());
+            out_1k[BATCH_1K - 1]
+        },
+        BATCH_1K,
+        40,
+    );
+    let b1k_xor2_2pass = bench_batch_median_ns(
+        || {
+            xor2_batch_two_pass(black_box(&nodes_1k), &mut out_1k, use_hw);
+            black_box(out_1k.as_slice());
+            out_1k[BATCH_1K - 1]
+        },
+        BATCH_1K,
+        40,
+    );
+    let b1k_seq2_1t = bench_batch_median_ns(
+        || {
+            hash_batch_parallel(black_box(&nodes_1k), &mut out_1k, 1, |d| {
+                mmo_512_fixed64(d, |s| perm_512_native_pair(s, use_hw))
+            });
+            black_box(out_1k.as_slice());
+            out_1k[BATCH_1K - 1]
+        },
+        BATCH_1K,
+        40,
+    );
+
+    let nodes: Vec<[u8; 64]> = (0..BATCH_16K)
+        .map(|k| std::array::from_fn(|i| ((k * 131 + i * 37 + 13) & 0xff) as u8))
+        .collect();
+    let mut out = vec![[0u8; 32]; BATCH_16K];
+    let mut tmp_a = vec![[0u8; 32]; BATCH_16K];
+    let mut tmp_b = vec![[0u8; 32]; BATCH_16K];
+
+    let b_xor2_1t = bench_batch_median_ns(
+        || {
+            hash_batch_parallel(black_box(&nodes), &mut out, 1, |d| salted_xor2_sha512_skein(d, use_hw));
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        4,
+    );
+    let b_seq2_1t = bench_batch_median_ns(
+        || {
+            hash_batch_parallel(black_box(&nodes), &mut out, 1, |d| {
+                mmo_512_fixed64(d, |s| perm_512_native_pair(s, use_hw))
+            });
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        4,
+    );
+    let b_xor2_split2t = bench_batch_median_ns(
+        || {
+            xor2_batch_split_2t(black_box(&nodes), &mut tmp_a, &mut tmp_b, &mut out, use_hw);
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        6,
+    );
+    let b_xor2_2t = bench_batch_median_ns(
+        || {
+            hash_batch_parallel(black_box(&nodes), &mut out, 2, |d| salted_xor2_sha512_skein(d, use_hw));
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        6,
+    );
+    let b_seq2_2t = bench_batch_median_ns(
+        || {
+            hash_batch_parallel(black_box(&nodes), &mut out, 2, |d| {
+                mmo_512_fixed64(d, |s| perm_512_native_pair(s, use_hw))
+            });
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        6,
+    );
+    let b_xor2_all = bench_batch_median_ns(
+        || {
+            hash_batch_parallel(black_box(&nodes), &mut out, n_cores, |d| salted_xor2_sha512_skein(d, use_hw));
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        16,
+    );
+    let b_seq2_all = bench_batch_median_ns(
+        || {
+            hash_batch_parallel(black_box(&nodes), &mut out, n_cores, |d| {
+                mmo_512_fixed64(d, |s| perm_512_native_pair(s, use_hw))
+            });
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        16,
+    );
+    let b_xor2_ns_1t = bench_batch_median_ns(
+        || {
+            hash_batch_parallel(black_box(&nodes), &mut out, 1, |d| xor2_sha512_skein_nospill(d, use_hw));
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        4,
+    );
+    let b_xor2_ns_split2t = bench_batch_median_ns(
+        || {
+            let src_nodes = black_box(nodes.as_slice());
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    for (dst, src) in tmp_a.iter_mut().zip(src_nodes.iter()) {
+                        let h1 = sha512::hash(src, use_hw);
+                        dst.copy_from_slice(&h1[..32]);
+                    }
+                });
+                s.spawn(|| {
+                    for (dst, src) in tmp_b.iter_mut().zip(src_nodes.iter()) {
+                        *dst = skein::skein_512_256(src);
+                    }
+                });
+            });
+            for i in 0..BATCH_16K {
+                out[i] = xor32(tmp_a[i], tmp_b[i]);
+            }
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        6,
+    );
+    let b_xor2_ns_2t = bench_batch_median_ns(
+        || {
+            hash_batch_parallel(black_box(&nodes), &mut out, 2, |d| xor2_sha512_skein_nospill(d, use_hw));
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        6,
+    );
+    let b_xor2_ns_all = bench_batch_median_ns(
+        || {
+            hash_batch_parallel(black_box(&nodes), &mut out, n_cores, |d| xor2_sha512_skein_nospill(d, use_hw));
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        16,
+    );
+    println!("  [1,024 nodes, 1T]");
+    println!("  1T  Salted XOR2 (suffix salt 69B, 1-pass):       {:7.1} ns/node ({:.2}x vs Seq2 1T)", b1k_xor2_1t, b1k_xor2_1t / b1k_seq2_1t);
+    println!("  1T  Salted XOR2 (suffix salt 69B, 2-pass):       {:7.1} ns/node ({:.2}x vs Seq2 1T)", b1k_xor2_2pass, b1k_xor2_2pass / b1k_seq2_1t);
+    println!("  1T  Seq512 Native 2x512b (SHA-512 + Threefish):  {:7.1} ns/node (1.00x)", b1k_seq2_1t);
+    println!("  [16,384 nodes, 1T / 2T / {}T]", n_cores);
+    println!("  1T  XOR2 (IV salt 64B, no block spill):          {:7.1} ns/node ({:.2}x vs Seq2 1T)", b_xor2_ns_1t, b_xor2_ns_1t / b_seq2_1t);
+    println!("  1T  XOR2 (suffix salt 69B, 1-pass):              {:7.1} ns/node ({:.2}x vs Seq2 1T)", b_xor2_1t, b_xor2_1t / b_seq2_1t);
+    println!("  1T  Seq512 Native 2x512b (SHA-512 + Threefish):  {:7.1} ns/node (1.00x)", b_seq2_1t);
+    println!("  2T  XOR2 (IV salt 64B, 1T SHA512 || 1T Skein):   {:7.1} ns/node ({:.2}x vs Seq2 2T)", b_xor2_ns_split2t, b_xor2_ns_split2t / b_seq2_2t);
+    println!("  2T  XOR2 (IV salt 64B, node-parallel 2T):        {:7.1} ns/node ({:.2}x vs Seq2 2T)", b_xor2_ns_2t, b_xor2_ns_2t / b_seq2_2t);
+    println!("  2T  XOR2 (suffix salt 69B, 1T SHA512 || Skein):  {:7.1} ns/node ({:.2}x vs Seq2 2T)", b_xor2_split2t, b_xor2_split2t / b_seq2_2t);
+    println!("  2T  XOR2 (suffix salt 69B, node-parallel 2T):    {:7.1} ns/node ({:.2}x vs Seq2 2T)", b_xor2_2t, b_xor2_2t / b_seq2_2t);
+    println!("  2T  Seq512 Native 2x512b (node-parallel, 2T):    {:7.1} ns/node (1.00x)", b_seq2_2t);
+    println!("  {:2}T XOR2 (IV salt 64B, node-parallel all):       {:7.1} ns/node ({:.2}x vs Seq2 {}T)", n_cores, b_xor2_ns_all, b_xor2_ns_all / b_seq2_all, n_cores);
+    println!("  {:2}T XOR2 (suffix salt 69B, node-parallel all):   {:7.1} ns/node ({:.2}x vs Seq2 {}T)", n_cores, b_xor2_all, b_xor2_all / b_seq2_all, n_cores);
+    println!("  {:2}T Seq512 Native 2x512b (node-parallel, all):   {:7.1} ns/node (1.00x)", n_cores, b_seq2_all);
 }
 
 #[cfg(test)]
@@ -499,5 +818,23 @@ mod tests {
             sponge_512(&base, keccak_only_feistel),
             sponge_512(&flipped, keccak_only_feistel),
         );
+    }
+
+    #[test]
+    fn test_xor2_batch_variants_match() {
+        let nodes: Vec<[u8; 64]> = (0..16)
+            .map(|k| std::array::from_fn(|i| ((k * 131 + i * 37 + 13) & 0xff) as u8))
+            .collect();
+        let mut out_1p = vec![[0u8; 32]; 16];
+        let mut out_2p = vec![[0u8; 32]; 16];
+        let mut out_sp = vec![[0u8; 32]; 16];
+        let mut tmp_a = vec![[0u8; 32]; 16];
+        let mut tmp_b = vec![[0u8; 32]; 16];
+
+        hash_batch_parallel(&nodes, &mut out_1p, 1, |d| salted_xor2_sha512_skein(d, false));
+        xor2_batch_two_pass(&nodes, &mut out_2p, false);
+        xor2_batch_split_2t(&nodes, &mut tmp_a, &mut tmp_b, &mut out_sp, false);
+        assert_eq!(out_1p, out_2p);
+        assert_eq!(out_1p, out_sp);
     }
 }
