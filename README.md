@@ -69,6 +69,8 @@ lake build --wfail
 
 ## Hardware Benchmarks (Apple M2 Pro, `aarch64`, `FEAT_SHA256=1`, `FEAT_SHA512=1`, `FEAT_SHA3=1`)
 
+![Sequential Unwrapped Permutation Combiners on Apple M2 Pro](assets/perm_combiner_bench.png)
+
 Zero-dependency Rust crate under `bench/`, verified bit-for-bit against official
 NIST FIPS 180-4 (`SHA-256`, `SHA-512`), FIPS 202 (`SHA3-256`), RFC 7693
 (`BLAKE2b-256`), and Skein 1.3 (`Skein-512-256`) test vectors plus a 1-of-4
