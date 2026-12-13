@@ -260,6 +260,368 @@ fn mmo_512_fixed64<F: FnMut(&mut [u64; 8])>(msg64: &[u8; 64], mut perm_fn: F) ->
     out
 }
 
+/// XMSS-T style tweakable 512-bit sequential permutation combiner:
+///   Q_T = Threefish-512_{PK.seed || ADRS, DOMAIN_TWEAK} ∘ SHA-512-perm_{PK.seed || ADRS || PAD}
+///   Th(PK.seed, ADRS, m) = Trunc_256(Q_T(IV ^ m) ^ m)
+/// Injects 32B PK.seed + 32B ADRS directly into SHA-512's 128B block and Threefish-512's 64B key
+/// at zero extra permutation calls.
+const XMSS_TF_DOMAIN_TWEAK: [u64; 2] = [0x584D_5353_5345_5135, 0x3132_4E4F_4445_0001];
+
+#[inline(always)]
+fn build_xmss_tweak_params(pk_seed: &[u8; 32], adrs: &[u8; 32]) -> ([u8; 128], [u64; 8]) {
+    let mut sha_blk = [0x36u8; 128];
+    sha_blk[..32].copy_from_slice(pk_seed);
+    sha_blk[32..64].copy_from_slice(adrs);
+    let mut tf_key = [0u64; 8];
+    for i in 0..4 {
+        tf_key[i] = u64::from_le_bytes(pk_seed[8 * i..8 * i + 8].try_into().unwrap());
+        tf_key[i + 4] = u64::from_le_bytes(adrs[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    (sha_blk, tf_key)
+}
+
+fn seq512_xmss_tweaked(pk_seed: &[u8; 32], adrs: &[u8; 32], msg64: &[u8; 64], use_hw: bool) -> [u8; 32] {
+    let (sha_blk, tf_key) = build_xmss_tweak_params(pk_seed, adrs);
+    mmo_512_fixed64(msg64, |state| {
+        sha512::perm_best(state, &sha_blk, use_hw);
+        skein::threefish512_perm(state, &tf_key, &XMSS_TF_DOMAIN_TWEAK);
+    })
+}
+
+/// Tweaked XMSS-T XOR2 baseline (models precomputed PK.seed IV, absorbing 32B ADRS || 64B node = 96B):
+/// SHA-512 stays at 1 block (96B <= 111B), while Skein-512-256 spills to 2 message blocks + 1 output block.
+fn xor2_xmss_tweaked_iv(adrs: &[u8; 32], msg64: &[u8; 64], use_hw: bool) -> [u8; 32] {
+    let mut buf = [0u8; 96];
+    buf[..32].copy_from_slice(adrs);
+    buf[32..96].copy_from_slice(msg64);
+    let h1_full = sha512::hash(&buf, use_hw);
+    let h1: [u8; 32] = h1_full[..32].try_into().unwrap();
+    let h2 = skein::skein_512_256(&buf);
+    xor32(h1, h2)
+}
+
+/// Heterogeneously fused tweaked XMSS-T XOR2 (96B = ADRS || node):
+/// overlaps NEON SHA-512(96B) with Skein UBI msg block 1 (first 64B),
+/// then runs Skein UBI msg block 2 (last 32B) + UBI output block.
+fn xor2_xmss_tweaked_fused_single(adrs: &[u8; 32], msg64: &[u8; 64], use_hw: bool) -> [u8; 32] {
+    const T_MSG_FIRST: u64 = (48u64 << 56) | (1u64 << 62);
+    const T_MSG_FINAL: u64 = (48u64 << 56) | (1u64 << 63);
+    const T_OUT_FIRST_FINAL: u64 = (63u64 << 56) | (1u64 << 62) | (1u64 << 63);
+
+    // Padded 128-byte SHA-512 block for 96-byte message (96 * 8 = 768 = 0x0300 bits)
+    let mut sha_blk = [0u8; 128];
+    sha_blk[..32].copy_from_slice(adrs);
+    sha_blk[32..96].copy_from_slice(msg64);
+    sha_blk[96] = 0x80;
+    sha_blk[126] = 0x03;
+    sha_blk[127] = 0x00;
+
+    let mut sha_st = sha512::IV;
+    let mut blk1_u64 = [0u64; 8];
+    for i in 0..8 {
+        blk1_u64[i] = u64::from_le_bytes(sha_blk[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    let mut tf_st = blk1_u64;
+    sha512::perm_and_threefish_fused(
+        &mut sha_st,
+        &sha_blk,
+        &mut tf_st,
+        &skein::SKEIN_512_256_IV,
+        &[64u64, T_MSG_FIRST],
+        use_hw,
+    );
+    let mut chain = [0u64; 8];
+    for i in 0..8 {
+        chain[i] = tf_st[i] ^ blk1_u64[i];
+    }
+
+    let mut blk2 = [0u8; 64];
+    blk2[..32].copy_from_slice(&msg64[32..64]);
+    skein::ubi_block(&mut chain, &blk2, 96, T_MSG_FINAL);
+
+    let mut out_st = [0u64; 8];
+    skein::threefish512_perm(&mut out_st, &chain, &[8u64, T_OUT_FIRST_FINAL]);
+
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        let h1_word = sha_st[i].wrapping_add(sha512::IV[i]).to_be_bytes();
+        let h2_word = out_st[i].to_le_bytes();
+        for b in 0..8 {
+            out[8 * i + b] = h1_word[b] ^ h2_word[b];
+        }
+    }
+    out
+}
+
+/// Single-node heterogeneously fused XOR2 (IV salt, 64 B):
+/// overlaps NEON SHA-512(m) with Skein's 1st scalar Threefish-512 UBI message block in one loop,
+/// then runs Skein's 2nd scalar Threefish-512 UBI output block.
+fn xor2_nospill_fused_single(msg64: &[u8; 64], use_hw: bool) -> [u8; 32] {
+    const T_MSG_FIRST_FINAL: u64 = (48u64 << 56) | (1u64 << 62) | (1u64 << 63);
+    const T_OUT_FIRST_FINAL: u64 = (63u64 << 56) | (1u64 << 62) | (1u64 << 63);
+
+    let sha_blk = sha512::pad_block_64(msg64);
+    let mut sha_st = sha512::IV;
+    let mut m_u64 = [0u64; 8];
+    for i in 0..8 {
+        m_u64[i] = u64::from_le_bytes(msg64[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    let mut tf_st = m_u64;
+    let tf_tweak = [64u64, T_MSG_FIRST_FINAL];
+
+    sha512::perm_and_threefish_fused(
+        &mut sha_st,
+        &sha_blk,
+        &mut tf_st,
+        &skein::SKEIN_512_256_IV,
+        &tf_tweak,
+        use_hw,
+    );
+
+    let mut chain = [0u64; 8];
+    for i in 0..8 {
+        chain[i] = tf_st[i] ^ m_u64[i];
+    }
+    // Skein output UBI stage (zero message block, pos=8)
+    let mut out_st = [0u64; 8];
+    skein::threefish512_perm(&mut out_st, &chain, &[8u64, T_OUT_FIRST_FINAL]);
+
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        let h1_word = sha_st[i].wrapping_add(sha512::IV[i]).to_be_bytes();
+        let h2_word = out_st[i].to_le_bytes();
+        for b in 0..8 {
+            out[8 * i + b] = h1_word[b] ^ h2_word[b];
+        }
+    }
+    out
+}
+
+/// 2-way intra-core interleaved XOR2 (IV salt, 64 B): pairs 2 independent nodes in 2-way HW SHA-512.
+fn xor2_nospill_batch_2x(nodes: &[[u8; 64]], out: &mut [[u8; 32]], use_hw: bool) {
+    let mut i = 0;
+    while i + 2 <= nodes.len() {
+        let (h1_0, h1_1) = sha512::hash_64b_2x(&nodes[i], &nodes[i + 1], use_hw);
+        let h2_0 = skein::skein_512_256(&nodes[i]);
+        let h2_1 = skein::skein_512_256(&nodes[i + 1]);
+        out[i] = xor32(h1_0, h2_0);
+        out[i + 1] = xor32(h1_1, h2_1);
+        i += 2;
+    }
+    while i < nodes.len() {
+        out[i] = xor2_sha512_skein_nospill(&nodes[i], use_hw);
+        i += 1;
+    }
+}
+
+/// Heterogeneously fused batch XOR2 (IV salt, 64 B): overlaps NEON SHA-512 with Skein UBI-1 per node.
+fn xor2_nospill_batch_fused(nodes: &[[u8; 64]], out: &mut [[u8; 32]], use_hw: bool) {
+    for (dst, src) in out.iter_mut().zip(nodes.iter()) {
+        *dst = xor2_nospill_fused_single(src, use_hw);
+    }
+}
+
+/// 2-way intra-core interleaved Seq512 Native Pair (2-way HW SHA-512 + 2x Threefish-512).
+fn seq512_batch_2x(nodes: &[[u8; 64]], out: &mut [[u8; 32]], use_hw: bool) {
+    let mut i = 0;
+    while i + 2 <= nodes.len() {
+        let mut m0 = [0u64; 8];
+        let mut m1 = [0u64; 8];
+        let mut s0 = sha512::IV;
+        let mut s1 = sha512::IV;
+        for w in 0..8 {
+            m0[w] = u64::from_le_bytes(nodes[i][8 * w..8 * w + 8].try_into().unwrap());
+            m1[w] = u64::from_le_bytes(nodes[i + 1][8 * w..8 * w + 8].try_into().unwrap());
+            s0[w] ^= m0[w];
+            s1[w] ^= m1[w];
+        }
+        #[cfg(target_arch = "aarch64")]
+        if use_hw {
+            unsafe { sha512::perm_hw_2x(&mut s0, &FIXED_SHA512_BLK, &mut s1, &FIXED_SHA512_BLK) };
+        } else {
+            sha512::perm_portable(&mut s0, &FIXED_SHA512_BLK);
+            sha512::perm_portable(&mut s1, &FIXED_SHA512_BLK);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = use_hw;
+            sha512::perm_portable(&mut s0, &FIXED_SHA512_BLK);
+            sha512::perm_portable(&mut s1, &FIXED_SHA512_BLK);
+        }
+        skein::threefish512_perm(&mut s0, &FIXED_TF_KEY, &FIXED_TF_TWEAK);
+        skein::threefish512_perm(&mut s1, &FIXED_TF_KEY, &FIXED_TF_TWEAK);
+        for w in 0..4 {
+            out[i][8 * w..8 * w + 8].copy_from_slice(&(s0[w] ^ m0[w]).to_le_bytes());
+            out[i + 1][8 * w..8 * w + 8].copy_from_slice(&(s1[w] ^ m1[w]).to_le_bytes());
+        }
+        i += 2;
+    }
+    while i < nodes.len() {
+        out[i] = mmo_512_fixed64(&nodes[i], |s| perm_512_native_pair(s, use_hw));
+        i += 1;
+    }
+}
+
+/// 4-way shared-schedule intra-core interleaved Seq512 Native Pair.
+fn seq512_batch_4x_shared(nodes: &[[u8; 64]], out: &mut [[u8; 32]], use_hw: bool) {
+    let mut i = 0;
+    while i + 4 <= nodes.len() {
+        let mut msgs = [[0u64; 8]; 4];
+        let mut states = [sha512::IV; 4];
+        for lane in 0..4 {
+            for w in 0..8 {
+                msgs[lane][w] =
+                    u64::from_le_bytes(nodes[i + lane][8 * w..8 * w + 8].try_into().unwrap());
+                states[lane][w] ^= msgs[lane][w];
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if use_hw {
+            unsafe { sha512::perm_hw_4x_shared_blk(&mut states, &FIXED_SHA512_BLK) };
+        } else {
+            for lane in 0..4 {
+                sha512::perm_portable(&mut states[lane], &FIXED_SHA512_BLK);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = use_hw;
+            for lane in 0..4 {
+                sha512::perm_portable(&mut states[lane], &FIXED_SHA512_BLK);
+            }
+        }
+        for lane in 0..4 {
+            skein::threefish512_perm(&mut states[lane], &FIXED_TF_KEY, &FIXED_TF_TWEAK);
+            for w in 0..4 {
+                out[i + lane][8 * w..8 * w + 8]
+                    .copy_from_slice(&(states[lane][w] ^ msgs[lane][w]).to_le_bytes());
+            }
+        }
+        i += 4;
+    }
+    while i < nodes.len() {
+        out[i] = mmo_512_fixed64(&nodes[i], |s| perm_512_native_pair(s, use_hw));
+        i += 1;
+    }
+}
+
+/// Software-pipelined heterogeneous Seq512 batch runner:
+/// overlaps scalar Threefish-512(node i) with NEON SHA-512(node i+1) on the same core.
+fn seq512_batch_pipelined_fused(nodes: &[[u8; 64]], out: &mut [[u8; 32]], use_hw: bool) {
+    let n = nodes.len();
+    if n == 0 {
+        return;
+    }
+    let load_node = |node: &[u8; 64]| -> ([u64; 8], [u64; 8]) {
+        let mut m = [0u64; 8];
+        let mut s = sha512::IV;
+        for w in 0..8 {
+            m[w] = u64::from_le_bytes(node[8 * w..8 * w + 8].try_into().unwrap());
+            s[w] ^= m[w];
+        }
+        (m, s)
+    };
+
+    // Prolog: SHA-512 on node 0
+    let (mut cur_m, mut cur_s) = load_node(&nodes[0]);
+    sha512::perm_best(&mut cur_s, &FIXED_SHA512_BLK, use_hw);
+
+    // Steady state: Threefish(node i) || SHA-512(node i+1)
+    for i in 0..n - 1 {
+        let (next_m, mut next_s) = load_node(&nodes[i + 1]);
+        sha512::perm_and_threefish_fused(
+            &mut next_s,
+            &FIXED_SHA512_BLK,
+            &mut cur_s,
+            &FIXED_TF_KEY,
+            &FIXED_TF_TWEAK,
+            use_hw,
+        );
+        for w in 0..4 {
+            out[i][8 * w..8 * w + 8].copy_from_slice(&(cur_s[w] ^ cur_m[w]).to_le_bytes());
+        }
+        cur_m = next_m;
+        cur_s = next_s;
+    }
+
+    // Epilog: Threefish on node n-1
+    skein::threefish512_perm(&mut cur_s, &FIXED_TF_KEY, &FIXED_TF_TWEAK);
+    for w in 0..4 {
+        out[n - 1][8 * w..8 * w + 8].copy_from_slice(&(cur_s[w] ^ cur_m[w]).to_le_bytes());
+    }
+}
+
+/// Software-pipelined heterogeneous XMSS-tweaked Seq512 (Q_T) batch runner:
+/// overlaps scalar Threefish-512_{T_i}(node i) with NEON SHA-512_{T_{i+1}}(node i+1).
+fn seq512_xmss_tweaked_batch_pipelined_fused(
+    pk_seed: &[u8; 32],
+    adrs_list: &[[u8; 32]],
+    nodes: &[[u8; 64]],
+    out: &mut [[u8; 32]],
+    use_hw: bool,
+) {
+    let n = nodes.len();
+    if n == 0 {
+        return;
+    }
+    let load_node = |node: &[u8; 64]| -> ([u64; 8], [u64; 8]) {
+        let mut m = [0u64; 8];
+        let mut s = sha512::IV;
+        for w in 0..8 {
+            m[w] = u64::from_le_bytes(node[8 * w..8 * w + 8].try_into().unwrap());
+            s[w] ^= m[w];
+        }
+        (m, s)
+    };
+
+    let (mut cur_m, mut cur_s) = load_node(&nodes[0]);
+    let (cur_sha_blk, mut cur_tf_key) = build_xmss_tweak_params(pk_seed, &adrs_list[0]);
+    sha512::perm_best(&mut cur_s, &cur_sha_blk, use_hw);
+
+    for i in 0..n - 1 {
+        let (next_m, mut next_s) = load_node(&nodes[i + 1]);
+        let (next_sha_blk, next_tf_key) = build_xmss_tweak_params(pk_seed, &adrs_list[i + 1]);
+        sha512::perm_and_threefish_fused(
+            &mut next_s,
+            &next_sha_blk,
+            &mut cur_s,
+            &cur_tf_key,
+            &XMSS_TF_DOMAIN_TWEAK,
+            use_hw,
+        );
+        for w in 0..4 {
+            out[i][8 * w..8 * w + 8].copy_from_slice(&(cur_s[w] ^ cur_m[w]).to_le_bytes());
+        }
+        cur_m = next_m;
+        cur_s = next_s;
+        cur_tf_key = next_tf_key;
+    }
+
+    skein::threefish512_perm(&mut cur_s, &cur_tf_key, &XMSS_TF_DOMAIN_TWEAK);
+    for w in 0..4 {
+        out[n - 1][8 * w..8 * w + 8].copy_from_slice(&(cur_s[w] ^ cur_m[w]).to_le_bytes());
+    }
+}
+
+fn hash_batch_chunked_parallel<F>(nodes: &[[u8; 64]], out: &mut [[u8; 32]], threads: usize, f: F)
+where
+    F: Fn(&[[u8; 64]], &mut [[u8; 32]]) + Sync,
+{
+    let n = nodes.len();
+    let t = threads.max(1).min(n);
+    if t == 1 {
+        f(nodes, out);
+        return;
+    }
+    let chunk = (n + t - 1) / t;
+    std::thread::scope(|s| {
+        let f_ref = &f;
+        for (out_chunk, in_chunk) in out.chunks_mut(chunk).zip(nodes.chunks(chunk)) {
+            s.spawn(move || f_ref(in_chunk, out_chunk));
+        }
+    });
+}
+
 /// CPU turbo-frequency warmup before any measurements.
 fn global_warmup(use_hw: bool) {
     let start = Instant::now();
@@ -686,6 +1048,236 @@ fn main() {
     println!("  {:2}T XOR2 (IV salt 64B, node-parallel all):       {:7.1} ns/node ({:.2}x vs Seq2 {}T)", n_cores, b_xor2_ns_all, b_xor2_ns_all / b_seq2_all, n_cores);
     println!("  {:2}T XOR2 (suffix salt 69B, node-parallel all):   {:7.1} ns/node ({:.2}x vs Seq2 {}T)", n_cores, b_xor2_all, b_xor2_all / b_seq2_all, n_cores);
     println!("  {:2}T Seq512 Native 2x512b (node-parallel, all):   {:7.1} ns/node (1.00x)", n_cores, b_seq2_all);
+
+    // 5. Intra-Core ILP (Single-Core Interleaving & NEON/Scalar Pipelining) + XMSS-T Tweaked Mode
+    println!("\n=== 5. Intra-Core ILP & XMSS-T Tweaked Mode (16,384 nodes, ns / node) ===");
+    let pk_seed: [u8; 32] = std::array::from_fn(|i| (i.wrapping_mul(53).wrapping_add(7)) as u8);
+    let adrs_list: Vec<[u8; 32]> = (0..BATCH_16K)
+        .map(|k| {
+            let mut a = [0u8; 32];
+            a[..8].copy_from_slice(&(k as u64).to_le_bytes());
+            a[8] = 0x02; // tree-node type domain tag
+            a
+        })
+        .collect();
+
+    // Single-node latency: fused XOR2 (NEON SHA-512 || scalar Skein UBI-1) vs Seq512 untweaked & tweaked
+    let s_xor2_fused = bench_median_ns(
+        |d| xor2_nospill_fused_single(d.try_into().unwrap(), use_hw),
+        &node64,
+        iters_node,
+    );
+    let s_seq2_tweaked = bench_median_ns(
+        |d| seq512_xmss_tweaked(&pk_seed, &adrs_list[0], d.try_into().unwrap(), use_hw),
+        &node64,
+        iters_node,
+    );
+    let s_xor2_tweaked = bench_median_ns(
+        |d| xor2_xmss_tweaked_iv(&adrs_list[0], d.try_into().unwrap(), use_hw),
+        &node64,
+        iters_node,
+    );
+
+    // 1T batched intra-core ILP variants (16,384 nodes)
+    let ilp_xor2_2x_1t = bench_batch_median_ns(
+        || {
+            xor2_nospill_batch_2x(black_box(&nodes), &mut out, use_hw);
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        4,
+    );
+    let ilp_xor2_fused_1t = bench_batch_median_ns(
+        || {
+            xor2_nospill_batch_fused(black_box(&nodes), &mut out, use_hw);
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        4,
+    );
+    let ilp_seq2_2x_1t = bench_batch_median_ns(
+        || {
+            seq512_batch_2x(black_box(&nodes), &mut out, use_hw);
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        4,
+    );
+    let ilp_seq2_4x_1t = bench_batch_median_ns(
+        || {
+            seq512_batch_4x_shared(black_box(&nodes), &mut out, use_hw);
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        4,
+    );
+    let ilp_seq2_pipe_1t = bench_batch_median_ns(
+        || {
+            seq512_batch_pipelined_fused(black_box(&nodes), &mut out, use_hw);
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        4,
+    );
+
+    // 1T XMSS-T tweaked baselines (unique 32B ADRS per node)
+    let xmss_xor2_1t = bench_batch_median_ns(
+        || {
+            let src_nodes = black_box(nodes.as_slice());
+            let src_adrs = black_box(adrs_list.as_slice());
+            for i in 0..BATCH_16K {
+                out[i] = xor2_xmss_tweaked_iv(&src_adrs[i], &src_nodes[i], use_hw);
+            }
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        4,
+    );
+    let xmss_xor2_fused_1t = bench_batch_median_ns(
+        || {
+            let src_nodes = black_box(nodes.as_slice());
+            let src_adrs = black_box(adrs_list.as_slice());
+            for i in 0..BATCH_16K {
+                out[i] = xor2_xmss_tweaked_fused_single(&src_adrs[i], &src_nodes[i], use_hw);
+            }
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        4,
+    );
+    let xmss_seq2_1t = bench_batch_median_ns(
+        || {
+            let src_nodes = black_box(nodes.as_slice());
+            let src_adrs = black_box(adrs_list.as_slice());
+            for i in 0..BATCH_16K {
+                out[i] = seq512_xmss_tweaked(&pk_seed, &src_adrs[i], &src_nodes[i], use_hw);
+            }
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        4,
+    );
+    let xmss_seq2_pipe_1t = bench_batch_median_ns(
+        || {
+            seq512_xmss_tweaked_batch_pipelined_fused(
+                &pk_seed,
+                black_box(&adrs_list),
+                black_box(&nodes),
+                &mut out,
+                use_hw,
+            );
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        4,
+    );
+
+    // All-core (12T) with intra-core fused kernels
+    let ilp_xor2_fused_all = bench_batch_median_ns(
+        || {
+            hash_batch_chunked_parallel(black_box(&nodes), &mut out, n_cores, |in_c, out_c| {
+                xor2_nospill_batch_fused(in_c, out_c, use_hw);
+            });
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        16,
+    );
+    let ilp_seq2_pipe_all = bench_batch_median_ns(
+        || {
+            hash_batch_chunked_parallel(black_box(&nodes), &mut out, n_cores, |in_c, out_c| {
+                seq512_batch_pipelined_fused(in_c, out_c, use_hw);
+            });
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        16,
+    );
+    let xmss_xor2_fused_all = bench_batch_median_ns(
+        || {
+            let src_nodes = black_box(nodes.as_slice());
+            let src_adrs = black_box(adrs_list.as_slice());
+            let chunk = (BATCH_16K + n_cores - 1) / n_cores;
+            std::thread::scope(|s| {
+                for ((out_c, in_c), adrs_c) in out
+                    .chunks_mut(chunk)
+                    .zip(src_nodes.chunks(chunk))
+                    .zip(src_adrs.chunks(chunk))
+                {
+                    s.spawn(move || {
+                        for i in 0..in_c.len() {
+                            out_c[i] = xor2_xmss_tweaked_fused_single(&adrs_c[i], &in_c[i], use_hw);
+                        }
+                    });
+                }
+            });
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        16,
+    );
+    let xmss_seq2_pipe_all = bench_batch_median_ns(
+        || {
+            let src_nodes = black_box(nodes.as_slice());
+            let src_adrs = black_box(adrs_list.as_slice());
+            let chunk = (BATCH_16K + n_cores - 1) / n_cores;
+            std::thread::scope(|s| {
+                for ((out_c, in_c), adrs_c) in out
+                    .chunks_mut(chunk)
+                    .zip(src_nodes.chunks(chunk))
+                    .zip(src_adrs.chunks(chunk))
+                {
+                    s.spawn(move || {
+                        seq512_xmss_tweaked_batch_pipelined_fused(&pk_seed, adrs_c, in_c, out_c, use_hw);
+                    });
+                }
+            });
+            black_box(out.as_slice());
+            out[BATCH_16K - 1]
+        },
+        BATCH_16K,
+        16,
+    );
+
+    println!("  [Single-node 1T latency]");
+    println!("  XOR2 (IV salt 64B, serial):                      {:7.1} ns", m_xor2_ns);
+    println!("  XOR2 (IV salt 64B, NEON SHA512 || Skein UBI-1):  {:7.1} ns ({:.2}x vs serial XOR2)", s_xor2_fused, m_xor2_ns / s_xor2_fused);
+    println!("  Seq512 Native Pair (untweaked):                  {:7.1} ns", m_pair);
+    println!("  Seq512 XMSS-Tweaked Q_T (32B seed + 32B ADRS):   {:7.1} ns ({:.2}x vs untweaked)", s_seq2_tweaked, s_seq2_tweaked / m_pair);
+    println!("  XOR2   XMSS-Tweaked IV (32B ADRS || 64B = 96B):  {:7.1} ns ({:.2}x vs Seq512 Q_T)", s_xor2_tweaked, s_xor2_tweaked / s_seq2_tweaked);
+
+    println!("  [Batched 16,384 nodes, 1T intra-core ILP]");
+    println!("  XOR2 (IV salt 64B) serial 1T:                    {:7.1} ns/node ({:.2}x vs Seq2 serial)", b_xor2_ns_1t, b_xor2_ns_1t / b_seq2_1t);
+    println!("  XOR2 (IV salt 64B) 2-way interleaved SHA-512:    {:7.1} ns/node ({:.2}x vs serial XOR2)", ilp_xor2_2x_1t, b_xor2_ns_1t / ilp_xor2_2x_1t);
+    println!("  XOR2 (IV salt 64B) NEON||Scalar fused:           {:7.1} ns/node ({:.2}x vs serial XOR2)", ilp_xor2_fused_1t, b_xor2_ns_1t / ilp_xor2_fused_1t);
+    println!("  Seq512 Native Pair serial 1T:                    {:7.1} ns/node (1.00x)", b_seq2_1t);
+    println!("  Seq512 Native Pair 2-way interleaved SHA-512:    {:7.1} ns/node ({:.2}x vs serial Seq2)", ilp_seq2_2x_1t, b_seq2_1t / ilp_seq2_2x_1t);
+    println!("  Seq512 Native Pair 4-way shared-sched SHA-512:   {:7.1} ns/node ({:.2}x vs serial Seq2)", ilp_seq2_4x_1t, b_seq2_1t / ilp_seq2_4x_1t);
+    println!("  Seq512 Native Pair NEON||Scalar pipelined:       {:7.1} ns/node ({:.2}x vs serial Seq2 | XOR2-fused/Seq2-pipe = {:.2}x)", ilp_seq2_pipe_1t, b_seq2_1t / ilp_seq2_pipe_1t, ilp_xor2_fused_1t / ilp_seq2_pipe_1t);
+
+    println!("  [Batched 16,384 nodes, XMSS-T tweaked (unique 32B ADRS per node), 1T]");
+    println!("  XOR2   XMSS-Tweaked IV (96B, serial):            {:7.1} ns/node ({:.2}x vs Seq2 Q_T serial)", xmss_xor2_1t, xmss_xor2_1t / xmss_seq2_1t);
+    println!("  XOR2   XMSS-Tweaked IV (96B, NEON||Scalar):      {:7.1} ns/node ({:.2}x vs Seq2 Q_T pipe)", xmss_xor2_fused_1t, xmss_xor2_fused_1t / xmss_seq2_pipe_1t);
+    println!("  Seq512 XMSS-Tweaked Q_T serial 1T:               {:7.1} ns/node (1.00x)", xmss_seq2_1t);
+    println!("  Seq512 XMSS-Tweaked Q_T NEON||Scalar pipelined:  {:7.1} ns/node ({:.2}x vs serial Q_T | XOR2-XMSS-fused/Seq2-Q_T-pipe = {:.2}x)", xmss_seq2_pipe_1t, xmss_seq2_1t / xmss_seq2_pipe_1t, xmss_xor2_fused_1t / xmss_seq2_pipe_1t);
+
+    println!("  [Batched 16,384 nodes, {}T node-parallel + intra-core fused]", n_cores);
+    println!("  {:2}T XOR2   (IV salt 64B) NEON||Scalar fused:     {:7.1} ns/node ({:.2}x vs Seq2 pipe {}T)", n_cores, ilp_xor2_fused_all, ilp_xor2_fused_all / ilp_seq2_pipe_all, n_cores);
+    println!("  {:2}T Seq512 Native Pair   NEON||Scalar pipelined: {:7.1} ns/node (1.00x)", n_cores, ilp_seq2_pipe_all);
+    println!("  {:2}T XOR2   XMSS-Tweaked  NEON||Scalar fused:     {:7.1} ns/node ({:.2}x vs Seq2 Q_T pipe {}T)", n_cores, xmss_xor2_fused_all, xmss_xor2_fused_all / xmss_seq2_pipe_all, n_cores);
+    println!("  {:2}T Seq512 XMSS-Tweaked  NEON||Scalar pipelined: {:7.1} ns/node ({:.2}x vs untweaked pipe)", n_cores, xmss_seq2_pipe_all, xmss_seq2_pipe_all / ilp_seq2_pipe_all);
 }
 
 #[cfg(test)]
@@ -836,5 +1428,73 @@ mod tests {
         xor2_batch_split_2t(&nodes, &mut tmp_a, &mut tmp_b, &mut out_sp, false);
         assert_eq!(out_1p, out_2p);
         assert_eq!(out_1p, out_sp);
+    }
+
+    #[test]
+    fn test_ilp_and_xmss_tweaked_kernels_match_reference() {
+        #[cfg(target_arch = "aarch64")]
+        let use_hw = std::arch::is_aarch64_feature_detected!("sha3");
+        #[cfg(not(target_arch = "aarch64"))]
+        let use_hw = false;
+
+        let nodes: Vec<[u8; 64]> = (0..16)
+            .map(|k| std::array::from_fn(|i| ((k * 131 + i * 37 + 13) & 0xff) as u8))
+            .collect();
+        let pk_seed: [u8; 32] = std::array::from_fn(|i| (i.wrapping_mul(53).wrapping_add(7)) as u8);
+        let adrs_list: Vec<[u8; 32]> = (0..16)
+            .map(|k| {
+                let mut a = [0u8; 32];
+                a[..8].copy_from_slice(&(k as u64).to_le_bytes());
+                a[8] = 0x02;
+                a
+            })
+            .collect();
+
+        // 1. Verify XOR2 (IV salt, 64B) 2-way and NEON||Scalar fused match reference bit-for-bit
+        let mut ref_xor2 = vec![[0u8; 32]; 16];
+        let mut out_xor2_2x = vec![[0u8; 32]; 16];
+        let mut out_xor2_fused = vec![[0u8; 32]; 16];
+        hash_batch_parallel(&nodes, &mut ref_xor2, 1, |d| xor2_sha512_skein_nospill(d, use_hw));
+        xor2_nospill_batch_2x(&nodes, &mut out_xor2_2x, use_hw);
+        xor2_nospill_batch_fused(&nodes, &mut out_xor2_fused, use_hw);
+        assert_eq!(out_xor2_2x, ref_xor2, "XOR2 2-way diverged from reference");
+        assert_eq!(out_xor2_fused, ref_xor2, "XOR2 fused diverged from reference");
+
+        // 2. Verify Seq512 Native Pair 2-way, 4-way shared, and pipelined fused match reference
+        let mut ref_seq2 = vec![[0u8; 32]; 16];
+        let mut out_seq2_2x = vec![[0u8; 32]; 16];
+        let mut out_seq2_4x = vec![[0u8; 32]; 16];
+        let mut out_seq2_pipe = vec![[0u8; 32]; 16];
+        hash_batch_parallel(&nodes, &mut ref_seq2, 1, |d| {
+            mmo_512_fixed64(d, |s| perm_512_native_pair(s, use_hw))
+        });
+        seq512_batch_2x(&nodes, &mut out_seq2_2x, use_hw);
+        seq512_batch_4x_shared(&nodes, &mut out_seq2_4x, use_hw);
+        seq512_batch_pipelined_fused(&nodes, &mut out_seq2_pipe, use_hw);
+        assert_eq!(out_seq2_2x, ref_seq2, "Seq512 2-way diverged from reference");
+        assert_eq!(out_seq2_4x, ref_seq2, "Seq512 4-way shared diverged from reference");
+        assert_eq!(out_seq2_pipe, ref_seq2, "Seq512 pipelined fused diverged from reference");
+
+        // 3. Verify XMSS-tweaked Seq512 Q_T pipelined and XOR2 tweaked fused match references bit-for-bit
+        let mut ref_xmss = vec![[0u8; 32]; 16];
+        let mut out_xmss_pipe = vec![[0u8; 32]; 16];
+        for i in 0..16 {
+            ref_xmss[i] = seq512_xmss_tweaked(&pk_seed, &adrs_list[i], &nodes[i], use_hw);
+            assert_eq!(
+                xor2_xmss_tweaked_fused_single(&adrs_list[i], &nodes[i], use_hw),
+                xor2_xmss_tweaked_iv(&adrs_list[i], &nodes[i], use_hw),
+                "XOR2 XMSS-tweaked fused diverged from reference"
+            );
+        }
+        seq512_xmss_tweaked_batch_pipelined_fused(&pk_seed, &adrs_list, &nodes, &mut out_xmss_pipe, use_hw);
+        assert_eq!(out_xmss_pipe, ref_xmss, "XMSS-tweaked Seq512 pipelined diverged");
+
+        // 4. Verify tweak sensitivity (changing PK.seed or ADRS changes digest)
+        let mut pk2 = pk_seed;
+        pk2[31] ^= 0x01;
+        let mut adrs2 = adrs_list[0];
+        adrs2[31] ^= 0x01;
+        assert_ne!(ref_xmss[0], seq512_xmss_tweaked(&pk2, &adrs_list[0], &nodes[0], use_hw));
+        assert_ne!(ref_xmss[0], seq512_xmss_tweaked(&pk_seed, &adrs2, &nodes[0], use_hw));
     }
 }

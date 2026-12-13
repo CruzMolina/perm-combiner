@@ -60,6 +60,7 @@ Built with Lean `v4.36.0` (core library only, no Mathlib download required, no
 | [Composition.lean](PermCombiner/Composition.lean) | `Bijection.composeList_isolate`, `uniform_chain_preserves_event_count`, `evalTree_reduce_exact`, `queryCount_reduce_exact` | `propext`, `Quot.sound` (+ `Classical.choice` in `Filter`) |
 | [FailureModes.lean](PermCombiner/FailureModes.lean) | `non_bijective_collision_propagates`, `constant_component_collapses_chain`, `xor_combiner_survives_constant_trapdoor`, `peeled_lane_parallel_distinguisher`, `lane_parallel_sponge_rate_independent`, `feistelRound`, `feistel1_fst_independent`, `feistelChain`, `adaptive_trapdoor_breaks_sequential`, `adaptive_trapdoor_breaks_xor` | `[]` / `propext`, `Quot.sound` (+ `Classical.choice` in `xor_combiner_survives_constant_trapdoor`) |
 | [UnwrappedBijections.lean](PermCombiner/UnwrappedBijections.lean) | `sha256PermBij` (256b), `sha512PermBij` (512b), `blake2bRoundBij` / `blake2bPermBij` (1024b), `threefish512RoundBij` / `threefish512PermBij` (512b), `keccakChiRowBij` (`χ⁴ = id`), `keccakThetaM_192` (`M¹⁹² = id` via GF(2) Frobenius `M⁶⁴ = N`, `N³ = id`), `keccakThetaBij`, `keccakRoundBij`, `keccakFPermBij` (1600b) | `propext`, `Quot.sound` (+ `Classical.choice` in `keccakFPermBij`) |
+| [QuantumAndTweak.lean](PermCombiner/QuantumAndTweak.lean) | `evalQuantum_reduce_exact`, `quantumQueryCount_reduce_exact`, `evalQuantum_chain_isolate`, `simXorOracleFwd_exact_clean_ancilla`, `simXorOracleFwd_eq_on_clean_ancilla`, `simXorOracleBwd_exact_clean_ancilla`, `simXorOracleBwd_eq_on_clean_ancilla`, `tweakable_evalQuantum_chain_isolate`, `xmssSeq512TweakBij`, `truncFeedForward_inverse_relation` | `propext`, `Quot.sound` (no `Classical.choice`) |
 
 Reproduce:
 
@@ -74,7 +75,8 @@ lake build --wfail
 Zero-dependency Rust crate under `bench/`, verified bit-for-bit against official
 NIST FIPS 180-4 (`SHA-256`, `SHA-512`), FIPS 202 (`SHA3-256`), RFC 7693
 (`BLAKE2b-256`), and Skein 1.3 (`Skein-512-256`) test vectors plus a 1-of-4
-full-input absorption test and XOR2 batch-equivalence test (7/7 tests pass on native ARMv8 hardware). All timings
+full-input absorption test, XOR2 batch-equivalence test, and ILP/XMSS-tweaked
+bit-for-bit equivalence test (8/8 tests pass on native ARMv8 hardware). All timings
 are **median of 7 trials** after a 250 ms CPU frequency warmup.
 
 ### 1. Raw Unwrapped Inner Permutation Latency (ns / call)
@@ -147,6 +149,31 @@ are shown:
 (1,024-node 1T batching gives the same ratio: 656.4 ns/node 1-pass and
 628.6 ns/node 2-pass for suffix-salted XOR2 vs. 303.8 ns/node for Seq512,
 2.07x to 2.16x.)
+
+### 5. Intra-Core ILP & XMSS-T Tweaked Mode (16,384 Nodes, Native `aarch64`, ns / node)
+
+Because ARMv8.2 `SHA-512` executes on NEON/crypto SIMD pipes (`v0-v31`) while
+`Threefish-512` executes on scalar integer ALU pipes (`x0-x30`), interleaving
+independent nodes within a single core overlaps both units with zero register
+conflict. Furthermore, injecting a 32-byte `PK.seed` + 32-byte per-node `ADRS`
+directly into `SHA-512`'s 128-byte block and `Threefish-512`'s 64-byte key gives
+a 1-call tweaked XMSS-T permutation `Q_T` at ~0 ns overhead (all rows below
+freshly measured in the same run; the 1T serial ratio matches Section 4 at ~1.57x):
+
+| Mode (16,384-node height-14 layer) | XOR2 (IV salt, 64 B) | Seq512 Native Pair | Ratio |
+|---|---:|---:|---:|
+| 1T serial (baseline) | 422.5 ns/node | **269.9 ns/node** | **1.57x** |
+| 1T 2-way interleaved HW `SHA-512` | 365.1 ns/node | **213.2 ns/node** | **1.71x** |
+| 1T 4-way shared-schedule HW `SHA-512` | n/a (per-node msg) | **194.8 ns/node** | n/a |
+| 1T NEON `SHA-512` \|\| Scalar `Threefish` fused/pipelined | 328.8 ns/node | **176.1 ns/node** | **1.87x** |
+| 12T node-parallel + intra-core fused/pipelined | 55.8 ns/node | **32.4 ns/node** | **1.72x** |
+
+| XMSS-T Tweaked Mode (unique 32 B `ADRS` per node) | XOR2 Tweaked IV (96 B) | Seq512 Tweaked `Q_T` | Ratio |
+|---|---:|---:|---:|
+| Single node (1T serial) | 581.3 ns | **275.7 ns** | **2.11x** |
+| 16,384 nodes (1T serial) | 579.4 ns/node | **279.2 ns/node** | **2.08x** |
+| 16,384 nodes (1T NEON \|\| Scalar fused/pipelined) | 496.7 ns/node | **193.2 ns/node** | **2.57x** |
+| 16,384 nodes (12T NEON \|\| Scalar fused/pipelined) | 78.9 ns/node | **35.8 ns/node** | **2.20x** |
 
 Reproduce:
 

@@ -1,8 +1,8 @@
 //! Skein 1.3 (Threefish-512 72-round tweakable block cipher + UBI Skein-512-256).
 
-const C240: u64 = 0x1BD1_1BDA_A9FC_1A22;
+pub const C240: u64 = 0x1BD1_1BDA_A9FC_1A22;
 
-const ROT: [[u32; 4]; 8] = [
+pub const ROT: [[u32; 4]; 8] = [
     [46, 36, 19, 37],
     [33, 27, 14, 42],
     [17, 49, 36, 39],
@@ -14,14 +14,13 @@ const ROT: [[u32; 4]; 8] = [
 ];
 
 #[inline(always)]
-fn mix(x: &mut [u64; 8], i: usize, j: usize, r: u32) {
+pub fn mix(x: &mut [u64; 8], i: usize, j: usize, r: u32) {
     x[i] = x[i].wrapping_add(x[j]);
     x[j] = x[j].rotate_left(r) ^ x[i];
 }
 
-/// Unwrapped 72-round Threefish-512 inner permutation (512-bit state, NO UBI feed-forward).
-#[inline]
-pub fn threefish512_perm(state: &mut [u64; 8], key: &[u64; 8], tweak: &[u64; 2]) {
+#[inline(always)]
+pub fn threefish_key_schedule(key: &[u64; 8], tweak: &[u64; 2]) -> ([u64; 9], [u64; 3]) {
     let mut kw = [0u64; 9];
     let mut kp = C240;
     for i in 0..8 {
@@ -30,52 +29,57 @@ pub fn threefish512_perm(state: &mut [u64; 8], key: &[u64; 8], tweak: &[u64; 2])
     }
     kw[8] = kp;
     let tw = [tweak[0], tweak[1], tweak[0] ^ tweak[1]];
+    (kw, tw)
+}
 
-    let mut x = *state;
-    for d in 0..18usize {
-        // Subkey injection every 4 rounds
-        let s = d;
-        for i in 0..5 {
-            x[i] = x[i].wrapping_add(kw[(s + i) % 9]);
-        }
-        x[5] = x[5].wrapping_add(kw[(s + 5) % 9]).wrapping_add(tw[s % 3]);
-        x[6] = x[6].wrapping_add(kw[(s + 6) % 9]).wrapping_add(tw[(s + 1) % 3]);
-        x[7] = x[7].wrapping_add(kw[(s + 7) % 9]).wrapping_add(s as u64);
-
-        let rbase = (d & 1) * 4;
-        for j in 0..4 {
-            let r = &ROT[rbase + j];
-            mix(&mut x, 0, 1, r[0]);
-            mix(&mut x, 2, 3, r[1]);
-            mix(&mut x, 4, 5, r[2]);
-            mix(&mut x, 6, 7, r[3]);
-            // Word permutation pi = [2, 1, 4, 7, 6, 5, 0, 3]
-            let t0 = x[0];
-            let t2 = x[2];
-            let t4 = x[4];
-            let t6 = x[6];
-            let t3 = x[3];
-            let t7 = x[7];
-            x[0] = t2;
-            x[2] = t4;
-            x[4] = t6;
-            x[6] = t0;
-            x[3] = t7;
-            x[7] = t3;
-        }
-    }
-    // Final subkey injection (s = 18)
-    let s = 18usize;
+#[inline(always)]
+pub fn threefish_add_subkey(x: &mut [u64; 8], kw: &[u64; 9], tw: &[u64; 3], s: usize) {
     for i in 0..5 {
         x[i] = x[i].wrapping_add(kw[(s + i) % 9]);
     }
     x[5] = x[5].wrapping_add(kw[(s + 5) % 9]).wrapping_add(tw[s % 3]);
     x[6] = x[6].wrapping_add(kw[(s + 6) % 9]).wrapping_add(tw[(s + 1) % 3]);
     x[7] = x[7].wrapping_add(kw[(s + 7) % 9]).wrapping_add(s as u64);
+}
+
+#[inline(always)]
+pub fn threefish_round(x: &mut [u64; 8], r: &[u32; 4]) {
+    mix(x, 0, 1, r[0]);
+    mix(x, 2, 3, r[1]);
+    mix(x, 4, 5, r[2]);
+    mix(x, 6, 7, r[3]);
+    let t0 = x[0];
+    let t2 = x[2];
+    let t4 = x[4];
+    let t6 = x[6];
+    let t3 = x[3];
+    let t7 = x[7];
+    x[0] = t2;
+    x[2] = t4;
+    x[4] = t6;
+    x[6] = t0;
+    x[3] = t7;
+    x[7] = t3;
+}
+
+/// Unwrapped 72-round Threefish-512 inner permutation (512-bit state, NO UBI feed-forward).
+#[inline]
+pub fn threefish512_perm(state: &mut [u64; 8], key: &[u64; 8], tweak: &[u64; 2]) {
+    let (kw, tw) = threefish_key_schedule(key, tweak);
+
+    let mut x = *state;
+    for d in 0..18usize {
+        threefish_add_subkey(&mut x, &kw, &tw, d);
+        let rbase = (d & 1) * 4;
+        for j in 0..4 {
+            threefish_round(&mut x, &ROT[rbase + j]);
+        }
+    }
+    threefish_add_subkey(&mut x, &kw, &tw, 18);
     *state = x;
 }
 
-fn ubi_block(chain: &mut [u64; 8], block: &[u8; 64], pos: u64, flags: u64) {
+pub fn ubi_block(chain: &mut [u64; 8], block: &[u8; 64], pos: u64, flags: u64) {
     let mut m = [0u64; 8];
     for i in 0..8 {
         m[i] = u64::from_le_bytes(block[8 * i..8 * i + 8].try_into().unwrap());
@@ -88,7 +92,7 @@ fn ubi_block(chain: &mut [u64; 8], block: &[u8; 64], pos: u64, flags: u64) {
 }
 
 /// Precomputed Skein-512-256 initial chain value G_0 (from Skein 1.3 specification Table 12).
-const SKEIN_512_256_IV: [u64; 8] = [
+pub const SKEIN_512_256_IV: [u64; 8] = [
     0xCCD0_44A1_2FDB_3E13, 0xE835_9030_1A79_A9EB,
     0x55AE_A061_4F81_6E6F, 0x2A27_67A4_AE9B_94DB,
     0xEC06_025E_74DD_7683, 0xE7A4_36CD_C474_6251,
